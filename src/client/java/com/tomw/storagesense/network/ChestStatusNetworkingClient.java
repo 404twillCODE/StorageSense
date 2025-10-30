@@ -10,13 +10,16 @@ import net.minecraft.util.math.BlockPos;
 public final class ChestStatusNetworkingClient {
     private static long lastSentAtMs = 0L;
     private static BlockPos lastSentPos = null;
+    private static BlockPos lastTargetPos = null;
+    private static long lastTargetUpdateMs = 0L;
 
     public static void register() {
         // Receive server response
-        ClientPlayNetworking.registerGlobalReceiver(ChestStatusNetworking.Response.ID, (payload, context) -> {
-            BlockPos pos = payload.pos;
-            boolean isChest = payload.isChest;
-            boolean showFull = payload.isFull;
+        ClientPlayNetworking.registerGlobalReceiver(ChestStatusNetworking.RESPONSE_ID, (payload, context) -> {
+                BlockPos pos = payload.pos();
+                boolean isChest = payload.isChest();
+                boolean showFull = payload.isFull();
+                java.util.List<String> preview = payload.preview();
             context.client().execute(() -> {
                 MinecraftClient mc = MinecraftClient.getInstance();
                 if (mc == null) return;
@@ -27,30 +30,38 @@ public final class ChestStatusNetworkingClient {
                     return;
                 }
                 
-                // Only show status if it's a chest and it's full
-                if (isChest && showFull) {
-                    HudOverlay.setChestStatus("Chest is Full");
-                } else {
-                    // Not a chest or not full - clear status
+                if (!isChest) {
                     HudOverlay.setChestStatus(null);
+                    return;
                 }
+
+                StringBuilder sb = new StringBuilder();
+                if (showFull) {
+                    sb.append("Chest is Full");
+                } else {
+                    sb.append("Chest Preview:");
+                }
+                if (preview != null && !preview.isEmpty()) {
+                    for (String line : preview) {
+                        sb.append('\n').append("• ").append(line);
+                    }
+                }
+                HudOverlay.setChestStatus(sb.toString());
             });
         });
 
-        // Periodically request status when looking at a block
-        // This works in multiplayer; in singleplayer, ChestListener handles it more efficiently
+        // Periodically request status when looking at a block (multiplayer only)
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.player == null || client.world == null) {
                 // Clear status when disconnected
                 HudOverlay.setChestStatus(null);
                 lastSentPos = null;
+                lastTargetPos = null;
                 return;
             }
             
-            // In singleplayer (integrated server), let ChestListener handle it - skip networking for efficiency
-            // Only use networking in multiplayer or when ChestListener can't work
+            // In singleplayer (integrated server), let ChestListener handle it - skip networking
             if (client.getServer() != null) {
-                // Singleplayer - ChestListener will handle it
                 return;
             }
             
@@ -58,12 +69,20 @@ public final class ChestStatusNetworkingClient {
                 // Clear status when not looking at any block
                 HudOverlay.setChestStatus(null);
                 lastSentPos = null;
+                lastTargetPos = null;
                 return;
             }
             
             // Rate limit to avoid spamming the server
             BlockPos pos = bhr.getBlockPos();
             long now = System.currentTimeMillis();
+            // Skip if still looking at same block and refreshed recently (< 3000 ms)
+            if (lastTargetPos != null && lastTargetPos.equals(pos) && (now - lastTargetUpdateMs) < 3000L) {
+                // Still enforce the short 300 ms movement rate limit
+                if (lastSentPos != null && lastSentPos.equals(pos) && now - lastSentAtMs < 300L) {
+                    return;
+                }
+            }
             if (lastSentPos != null && lastSentPos.equals(pos) && now - lastSentAtMs < 300L) {
                 return; // rate limit
             }
@@ -72,10 +91,11 @@ public final class ChestStatusNetworkingClient {
             if (client.getNetworkHandler() != null) {
                 lastSentPos = pos;
                 lastSentAtMs = now;
+                lastTargetPos = pos;
+                lastTargetUpdateMs = now;
                 ClientPlayNetworking.send(new ChestStatusNetworking.Request(pos));
             }
         });
     }
 }
-
 

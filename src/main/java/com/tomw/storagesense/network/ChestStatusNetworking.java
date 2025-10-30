@@ -11,81 +11,113 @@ import net.minecraft.network.PacketByteBuf;
 import net.minecraft.network.codec.PacketCodec;
 import net.minecraft.network.codec.PacketCodecs;
 import net.minecraft.network.packet.CustomPayload;
+import net.minecraft.network.packet.CustomPayload.Id;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
 
 public final class ChestStatusNetworking {
-    public static final class Request implements CustomPayload {
-        public static final Id<Request> ID = new Id<>(Identifier.of("storagesense", "chest_status_req"));
-        public static final PacketCodec<PacketByteBuf, Request> CODEC = PacketCodec.tuple(BlockPos.PACKET_CODEC, r -> r.pos, pos -> new Request(pos));
-        public final BlockPos pos;
-        public Request(BlockPos pos) { this.pos = pos; }
-        @Override public Id<? extends CustomPayload> getId() { return ID; }
-    }
 
-    public static final class Response implements CustomPayload {
-        public static final Id<Response> ID = new Id<>(Identifier.of("storagesense", "chest_status_resp"));
-        public static final PacketCodec<PacketByteBuf, Response> CODEC = PacketCodec.tuple(BlockPos.PACKET_CODEC, r -> r.pos, PacketCodecs.BOOLEAN, r -> r.isChest, PacketCodecs.BOOLEAN, r -> r.isFull, (pos, isChest, isFull) -> new Response(pos, isChest, isFull));
-        public final BlockPos pos; public final boolean isChest; public final boolean isFull;
-        public Response(BlockPos pos, boolean isChest, boolean isFull) { this.pos = pos; this.isChest = isChest; this.isFull = isFull; }
-        @Override public Id<? extends CustomPayload> getId() { return ID; }
-    }
+    // === Custom Payload Identifiers ===
+    public static final Id<Request> REQUEST_ID =
+            new Id<>(Identifier.of("storagesense", "chest_status_request"));
+    public static final Id<Response> RESPONSE_ID =
+            new Id<>(Identifier.of("storagesense", "chest_status_response"));
 
+    // === Server registration ===
     public static void registerServer() {
-        PayloadTypeRegistry.playC2S().register(Request.ID, Request.CODEC);
-        PayloadTypeRegistry.playS2C().register(Response.ID, Response.CODEC);
-
-        ServerPlayNetworking.registerGlobalReceiver(Request.ID, (payload, context) -> {
-            ServerPlayerEntity player = context.player();
-            context.server().execute(() -> {
-                net.minecraft.server.world.ServerWorld world = (net.minecraft.server.world.ServerWorld) player.getEntityWorld();
-                handleRequest(player, payload.pos, world);
-            });
+        // Register payload types first (required for Fabric 1.21+)
+        PayloadTypeRegistry.playC2S().register(REQUEST_ID, Request.CODEC);
+        PayloadTypeRegistry.playS2C().register(RESPONSE_ID, Response.CODEC);
+        
+        // Then register the receiver
+        ServerPlayNetworking.registerGlobalReceiver(REQUEST_ID, (payload, context) -> {
+            BlockPos pos = payload.pos();
+            context.server().execute(() -> handleRequest(context.player(), pos));
         });
     }
 
-    private static void handleRequest(ServerPlayerEntity player, BlockPos pos, net.minecraft.server.world.ServerWorld world) {
+    private static void handleRequest(ServerPlayerEntity player, BlockPos pos) {
+        net.minecraft.server.world.ServerWorld world = (net.minecraft.server.world.ServerWorld) player.getEntityWorld();
         BlockState state = world.getBlockState(pos);
+        BlockEntity be = world.getBlockEntity(pos);
+
         boolean isChest = false;
         boolean isFull = false;
-        if (state.getBlock() instanceof ChestBlock chestBlock) {
+        java.util.List<String> preview = java.util.Collections.emptyList();
+
+        if (state.getBlock() instanceof ChestBlock && be instanceof ChestBlockEntity chestBE) {
             isChest = true;
             Inventory inv = null;
             
-            // Method 1: Use ChestBlock.getInventory - this handles both single and double chests correctly
-            // For double chests, this returns the combined inventory
+            // Try to get inventory using ChestBlock.getInventory (handles double chests)
             try {
-                inv = ChestBlock.getInventory(chestBlock, state, world, pos, false);
-                // If that fails, try with true (allow creating)
+                inv = ChestBlock.getInventory((ChestBlock) state.getBlock(), state, world, pos, false);
                 if (inv == null) {
-                    inv = ChestBlock.getInventory(chestBlock, state, world, pos, true);
+                    inv = ChestBlock.getInventory((ChestBlock) state.getBlock(), state, world, pos, true);
                 }
             } catch (Exception e) {
-                // Ignore errors and try alternative method
+                // Ignore errors
             }
             
-            // Method 2: Fallback to block entity (only works for single chests)
-            if (inv == null) {
-                BlockEntity be = world.getBlockEntity(pos);
-                if (be instanceof ChestBlockEntity chestBE) {
-                    inv = chestBE;
-                }
-            }
-            
+            // Fallback to block entity if getInventory failed
+            if (inv == null) inv = chestBE;
+
             if (inv != null) {
                 boolean anyEmpty = false;
-                int invSize = inv.size();
-                for (int i = 0; i < invSize; i++) {
-                    if (inv.getStack(i).isEmpty()) {
+                java.util.List<String> lines = new java.util.ArrayList<>();
+                int added = 0;
+                for (int i = 0; i < inv.size(); i++) {
+                    var stack = inv.getStack(i);
+                    if (stack.isEmpty()) {
                         anyEmpty = true;
-                        break;
+                        continue;
+                    }
+                    if (added < 5) {
+                        String name = stack.getName().getString();
+                        lines.add(name + " x" + stack.getCount());
+                        added++;
                     }
                 }
+                preview = lines;
                 isFull = !anyEmpty;
             }
         }
-        ServerPlayNetworking.send(player, new Response(pos, isChest, isFull));
+
+        // send response back to client
+        ServerPlayNetworking.send(player, new Response(pos, isChest, isFull, preview));
+    }
+
+    // === Custom Payload Definitions ===
+
+    public record Request(BlockPos pos) implements CustomPayload {
+        public static final Id<Request> ID = REQUEST_ID;
+        public static final PacketCodec<PacketByteBuf, Request> CODEC = PacketCodec.tuple(
+            BlockPos.PACKET_CODEC,
+            Request::pos,
+            Request::new
+        );
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
+    }
+
+    public record Response(BlockPos pos, boolean isChest, boolean isFull, java.util.List<String> preview) implements CustomPayload {
+        public static final Id<Response> ID = RESPONSE_ID;
+        public static final PacketCodec<PacketByteBuf, Response> CODEC = PacketCodec.tuple(
+            BlockPos.PACKET_CODEC, Response::pos,
+            PacketCodecs.BOOLEAN, Response::isChest,
+            PacketCodecs.BOOLEAN, Response::isFull,
+            PacketCodecs.STRING.collect(PacketCodecs.toCollection(java.util.ArrayList::new)), Response::preview,
+            Response::new
+        );
+
+        @Override
+        public Id<? extends CustomPayload> getId() {
+            return ID;
+        }
     }
 }
 

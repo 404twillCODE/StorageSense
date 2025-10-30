@@ -37,12 +37,15 @@ public final class HudOverlay {
         }
 
         if (ModConfig.get().showChestFullAlert && chestStatusText != null) {
-            String text = chestStatusText;
-            int width = tr.getWidth(text);
+            String[] lines = chestStatusText.split("\\n");
             int screenHeight = mc.getWindow().getScaledHeight();
-            int x = (int)((screenWidth - width) / 2f);
             int y = (int)(screenHeight / 2f + 12);
-            context.drawTextWithShadow(tr, Text.literal(text), x, y, 0xFFFFFFFF);
+            for (String line : lines) {
+                int width = tr.getWidth(line);
+                int x = (int)((screenWidth - width) / 2f);
+                context.drawTextWithShadow(tr, Text.literal(line), x, y, 0xFFFFFFFF);
+                y += 10; // line spacing
+            }
         }
     }
 }
